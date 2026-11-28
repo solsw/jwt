@@ -51,8 +51,9 @@ func TestParse(t *testing.T) {
 			wantErr: true,
 		},
 		{name: "empty payload",
-			args:    args{jwt: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..sig"},
-			wantErr: true,
+			args:       args{jwt: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..sig"},
+			wantHeader: `{"alg":"HS256","typ":"JWT"}`,
+			wantErr:    true,
 		},
 		{name: "malformed payload",
 			args:       args{jwt: jwtFromFile("testdata/token.payload.not.base64")},
@@ -116,6 +117,74 @@ func TestSentinelErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if !errors.Is(tt.err, tt.wantErr) {
 				t.Errorf("got error %v, want errors.Is(_, %v)", tt.err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestTokenStructure(t *testing.T) {
+	encode := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	object := encode("{}")
+	for _, tc := range []struct {
+		name, header, payload, signature string
+		wantHeader, wantPayload          string
+	}{
+		{"plain text header", encode("text"), object, "", "", ""},
+		{"array header", encode("[]"), object, "", "", ""},
+		{"null payload", object, encode("null"), "", "{}", ""},
+		{"trailing object", object, encode(`{"iat":1} {}`), "", "{}", ""},
+		{"trailing junk", object, encode(`{"iat":1}x`), "", "{}", ""},
+		{"invalid UTF-8", object, encode("{\"x\":\"\xff\"}"), "", "{}", ""},
+		{"newline in header", "e\n30", object, "", "", ""},
+		{"newline in payload", object, "e\r30", "", "{}", ""},
+		{"newline in signature", object, object, "Y\r\nQ", "{}", "{}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := tc.header + "." + tc.payload + "." + tc.signature
+			header, payload, sig, err := Parse(token)
+			if !errors.Is(err, ErrMalformed) || header != tc.wantHeader || payload != tc.wantPayload || sig != nil {
+				t.Errorf("Parse() = %q, %q, %v, %v", header, payload, sig, err)
+			}
+			if err := Valid(token); !errors.Is(err, ErrMalformed) {
+				t.Errorf("Valid() = %v, want ErrMalformed", err)
+			}
+			if _, err := UnixTime(token, "iat"); !errors.Is(err, ErrMalformed) {
+				t.Errorf("UnixTime() error = %v, want ErrMalformed", err)
+			}
+		})
+	}
+	// Preserve whitespace inside decoded JSON and allow the empty signature.
+	jsonText := " \n{}\t"
+	token := encode(jsonText) + "." + encode(jsonText) + "."
+	if h, p, sig, err := Parse(token); err != nil || h != jsonText || p != jsonText || len(sig) != 0 {
+		t.Errorf("Parse() = %q, %q, %v, %v", h, p, sig, err)
+	}
+}
+
+func TestUnixTimeRounding(t *testing.T) {
+	for _, tc := range []struct {
+		number  string
+		want    int64
+		wantErr error
+	}{
+		{"9007199254740993.0", 9007199254740993, nil},
+		{"9.007199254740993e+15", 9007199254740993, nil},
+		{"1516239022.499999999", 1516239022, nil},
+		{"-0.005E2", -1, nil},
+		{"5e-1", 1, nil},
+		{"9223372036854775807.4", 9223372036854775807, nil},
+		{"9223372036854775807.5", 0, ErrClaimType},
+		{"-9223372036854775807.5", -9223372036854775808, nil},
+		{"-9223372036854775808.5", 0, ErrClaimType},
+		{"-9223372036854775809", 0, ErrClaimType},
+		{"1e99999999999999999999", 0, ErrClaimType},
+		{"1e-99999999999999999999", 0, nil},
+		{"0e99999999999999999999", 0, nil},
+	} {
+		t.Run(tc.number, func(t *testing.T) {
+			got, err := UnixTime(jwtWithPayload(`{"iat":`+tc.number+`}`), "iat")
+			if got != tc.want || !errors.Is(err, tc.wantErr) {
+				t.Errorf("UnixTime() = %d, %v, want %d, %v", got, err, tc.want, tc.wantErr)
 			}
 		})
 	}

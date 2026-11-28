@@ -1,19 +1,22 @@
 package jwt
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Sentinel errors returned (wrapped) by this package; test for them with [errors.Is].
 var (
 	// ErrMalformed indicates the JWT is not well-formed (empty, wrong number of
-	// parts, empty/undecodable header, payload or signature).
+	// parts, invalid base64url, or a header or payload that is not a JSON object).
 	ErrMalformed = errors.New("malformed JWT")
 	// ErrClaimNotFound indicates the requested claim is absent from the payload.
 	ErrClaimNotFound = errors.New("claim not found")
@@ -22,6 +25,7 @@ var (
 )
 
 // Parse [parses] a [JWT]. Surrounding whitespace (e.g. a trailing newline) is ignored.
+// The decoded header and payload must each contain one UTF-8 JSON object.
 //
 // On error, the components decoded before the failure are still returned (so a payload
 // error yields the already-decoded header, and so on); all later components are zero.
@@ -37,22 +41,38 @@ func Parse(jwt string) (header, payload string, signature []byte, err error) {
 	if len(pp) != 3 {
 		return "", "", nil, fmt.Errorf("%w: want 3 dot-separated parts, got %d", ErrMalformed, len(pp))
 	}
-	if pp[0] == "" || pp[1] == "" {
-		return "", "", nil, fmt.Errorf("%w: empty header or payload", ErrMalformed)
-	}
-	bbHeader, err := base64.RawURLEncoding.DecodeString(pp[0])
+	header, err = decodeObject(pp[0])
 	if err != nil {
 		return "", "", nil, fmt.Errorf("%w: header: %w", ErrMalformed, err)
 	}
-	bbPayload, err := base64.RawURLEncoding.DecodeString(pp[1])
+	payload, err = decodeObject(pp[1])
 	if err != nil {
-		return string(bbHeader), "", nil, fmt.Errorf("%w: payload: %w", ErrMalformed, err)
+		return header, "", nil, fmt.Errorf("%w: payload: %w", ErrMalformed, err)
 	}
-	bbSignature, err := base64.RawURLEncoding.DecodeString(pp[2])
+	signature, err = decodeSegment(pp[2])
 	if err != nil {
-		return string(bbHeader), string(bbPayload), nil, fmt.Errorf("%w: signature: %w", ErrMalformed, err)
+		return header, payload, nil, fmt.Errorf("%w: signature: %w", ErrMalformed, err)
 	}
-	return string(bbHeader), string(bbPayload), bbSignature, nil
+	return header, payload, signature, nil
+}
+
+func decodeSegment(segment string) ([]byte, error) {
+	// DecodeString silently skips CR and LF.
+	if i := strings.IndexAny(segment, "\r\n"); i >= 0 {
+		return nil, base64.CorruptInputError(i)
+	}
+	return base64.RawURLEncoding.DecodeString(segment)
+}
+
+func decodeObject(segment string) (string, error) {
+	data, err := decodeSegment(segment)
+	if err != nil {
+		return "", err
+	}
+	if !bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{")) || !utf8.Valid(data) || !json.Valid(data) {
+		return "", errors.New("expected a UTF-8 JSON object")
+	}
+	return string(data), nil
 }
 
 // Valid reports whether 'jwt' is well-formed (i.e. successfully parses via [Parse]).
@@ -91,23 +111,61 @@ func UnixTime(jwt, code string) (int64, error) {
 	if !ok {
 		return 0, fmt.Errorf("%w: code %q is not a number", ErrClaimType, code)
 	}
-	// Exact path: integer-valued claim that fits in int64.
-	if i, err := num.Int64(); err == nil {
-		return i, nil
-	}
-	// Fractional or out-of-int64-range: round, then bounds-check.
-	f, err := num.Float64()
-	if err != nil {
-		return 0, fmt.Errorf("%w: code %q is not a number", ErrClaimType, code)
-	}
-	r := math.Round(f)
-	// math.MaxInt64 is not representable as float64 (rounds up to 2^63), so compare
-	// against the largest float64 that is <= math.MaxInt64 to avoid an overflowing conversion.
-	const maxSafe = math.MaxInt64 - 1023
-	if r < math.MinInt64 || r > maxSafe {
+	seconds, ok := roundedInt64(num)
+	if !ok {
 		return 0, fmt.Errorf("%w: code %q is out of int64 range", ErrClaimType, code)
 	}
-	return int64(r), nil
+	return seconds, nil
+}
+
+// roundedInt64 rounds a syntactically valid JSON number, with ties away from zero.
+func roundedInt64(num json.Number) (int64, bool) {
+	if n, err := num.Int64(); err == nil {
+		return n, true
+	}
+	mantissa, negative := strings.CutPrefix(num.String(), "-")
+	var exponent int64
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		// ParseInt saturates on overflow. Either limit puts the decimal point
+		// far enough from the significant digits to decide the result below.
+		exponent, _ = strconv.ParseInt(mantissa[i+1:], 10, 64)
+		mantissa = mantissa[:i]
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if len(digits) == 0 {
+		return 0, true
+	}
+	// point counts significant digits before the decimal point. Compare before
+	// adding the exponent so even extreme exponents cannot overflow the sum.
+	point := int64(len(digits) - len(fraction))
+	if exponent < -point {
+		return 0, true
+	}
+	if exponent > 19-point {
+		return 0, false
+	}
+	point += exponent
+	var magnitude uint64
+	for i := int64(0); i < point; i++ {
+		magnitude *= 10
+		if i < int64(len(digits)) {
+			magnitude += uint64(digits[i] - '0')
+		}
+	}
+	if point < int64(len(digits)) && digits[point] >= '5' {
+		magnitude++
+	}
+	if negative && magnitude == uint64(1)<<63 {
+		return math.MinInt64, true
+	}
+	if magnitude > math.MaxInt64 {
+		return 0, false
+	}
+	if negative {
+		return -int64(magnitude), true
+	}
+	return int64(magnitude), true
 }
 
 // Time returns the time from the claim with 'code' (if any) from [JWT]'s payload,

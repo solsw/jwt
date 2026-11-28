@@ -2,16 +2,16 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/solsw/jwt.svg)](https://pkg.go.dev/github.com/solsw/jwt)
 [![GitHub](https://img.shields.io/badge/github--green?logo=github)](https://github.com/solsw/jwt)
 
-Package **jwt** contains [JWT](https://en.wikipedia.org/wiki/JSON_Web_Token)-related helpers for Go.
+Package **jwt** decodes three-part JSON Web Tokens (JWTs) and reads numeric time claims such as `iat`, `exp`, and `nbf`.
 
 > [!IMPORTANT]
-> These helpers only **parse and decode** tokens. They perform **no cryptographic
-> verification**: the signature, expiration and other claims are **not** checked, so
-> they must not be used on their own to decide whether a token is authentic or
-> authorized. For full verification (signature, `exp`, `nbf`, issuer, …) use a
-> dedicated JWT library.
+> Treat decoded claims as untrusted input. Before using a token for authorization,
+> use a JWT verification library to verify its signature and enforce your
+> application's claim requirements, including expiration and issuer.
 
 ## Install
+
+Requires Go 1.26 or later.
 
 ```sh
 go get github.com/solsw/jwt
@@ -21,48 +21,47 @@ go get github.com/solsw/jwt
 
 ### `func Parse(jwt string) (header, payload string, signature []byte, err error)`
 
-Splits a JWT into its three [structural parts](https://en.wikipedia.org/wiki/JSON_Web_Token#Structure)
-and base64url-decodes each one. `header` and `payload` are returned as their decoded
-JSON strings; `signature` is the raw decoded bytes.
+Returns the original decoded JSON text of the header and payload, including JSON
+whitespace, and the raw signature bytes.
 
 - Surrounding whitespace (e.g. a trailing newline) is ignored.
-- A token is rejected as malformed if it is empty, does not have exactly three
-  dot-separated parts, has an empty header or payload, or has any part that is not
-  valid base64url.
-- On error, the components decoded **before** the failure are still returned (a
-  payload error yields the already-decoded header, and so on); later components are
-  zero.
+- The token must contain three dot-separated, unpadded base64url segments. Embedded line
+  breaks are rejected. The signature segment may be empty.
+- The decoded header and payload must each contain exactly one UTF-8 JSON object.
+- A malformed token returns `ErrMalformed`. An empty or invalid payload still
+  returns the valid header. An invalid signature encoding returns both the valid
+  header and payload. The signature is `nil` on every error.
 
 ### `func Valid(jwt string) error`
 
-Reports whether `jwt` is well-formed (i.e. parses via `Parse`). Returns `nil` if
-well-formed. **No** cryptographic verification is performed — see the note above.
+Returns `nil` when `Parse` succeeds and the same error when it fails. A token
+with an expired `exp` claim can pass this structural check.
 
 ### `func UnixTime(jwt, code string) (int64, error)`
 
-Returns the [Unix time](https://en.wikipedia.org/wiki/Unix_time) (seconds) from the
-claim named `code` in the payload — useful for standard time claims such as `iat`,
-`exp` and `nbf`.
+Reads the top-level JSON number named `code` as seconds since the Unix epoch.
+For example, `UnixTime(token, "exp")` returns the expiration timestamp.
 
 - Integer claims that fit in `int64` are returned exactly (no float64 precision loss).
-- Fractional values are rounded to the nearest integer.
-- Values outside the `int64` range yield an error.
+- Fractional values are rounded to the nearest second, with ties away from zero.
+  For example, `1.5` becomes `2` and `-5e-1` becomes `-1`.
+- A rounded value outside the `int64` range yields `ErrClaimType`.
 
 ### `func Time(jwt, code string) (time.Time, error)`
 
-Convenience wrapper around `UnixTime` that returns the claim as a `time.Time`
-(`time.Unix(n, 0)`).
+Returns `time.Unix(n, 0)` for the seconds read by `UnixTime`. On error it
+returns the zero `time.Time` and propagates the same error.
 
 ## Errors
 
-The package wraps these sentinel errors; test for them with
-[`errors.Is`](https://pkg.go.dev/errors#Is):
+Use `errors.Is(err, jwt.ErrMalformed)` or the corresponding sentinel below to
+identify a wrapped error.
 
-| Error              | Meaning                                                            |
-| ------------------ | ----------------------------------------------------------------- |
-| `ErrMalformed`     | The JWT is not well-formed (empty, wrong part count, undecodable). |
-| `ErrClaimNotFound` | The requested claim is absent from the payload.                   |
-| `ErrClaimType`     | The claim exists but is not an `int64`-valued number.             |
+| Error | Meaning |
+| --- | --- |
+| `ErrMalformed` | The token has the wrong segment count, an invalid encoding, or a header or payload that fails the JSON object check. |
+| `ErrClaimNotFound` | The payload is a valid object and the requested key is absent. |
+| `ErrClaimType` | The claim contains a nonnumeric value (including `null` or a quoted number), or its rounded value exceeds the `int64` range. |
 
 ## Examples
 
@@ -94,9 +93,14 @@ func main() {
 	}
 	fmt.Println(iat.UTC()) // 2018-01-18 01:30:22 +0000 UTC
 
-	// Optional claims: distinguish "absent" from other errors.
-	if _, err := jwt.UnixTime(token, "exp"); errors.Is(err, jwt.ErrClaimNotFound) {
+	exp, err := jwt.UnixTime(token, "exp")
+	switch {
+	case errors.Is(err, jwt.ErrClaimNotFound):
 		fmt.Println("no expiration claim")
+	case err != nil:
+		panic(err)
+	default:
+		fmt.Println("expiration in Unix seconds", exp)
 	}
 }
 ```
